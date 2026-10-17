@@ -670,9 +670,14 @@ func (rt *roundTripper) dialTLSHTTP2(network, addr string, _ *tls.Config) (net.C
 	if !timer.Stop() {
 		if err == nil {
 			_ = conn.Close()
+
+			return nil, fmt.Errorf("tls-client: HTTP/2 dial to %s did not finish within %s: %w", addr, rt.http2RedialTimeout, context.DeadlineExceeded)
 		}
 
-		return nil, fmt.Errorf("tls-client: HTTP/2 dial to %s did not finish within %s: %w", addr, rt.http2RedialTimeout, context.DeadlineExceeded)
+		// Keep the dial's own error. Callers read it ("dial tcp", "proxyconnect")
+		// as proof that a request never left the machine, and the bound alone
+		// would hide that.
+		return nil, fmt.Errorf("tls-client: HTTP/2 dial to %s did not finish within %s: %w: %w", addr, rt.http2RedialTimeout, context.DeadlineExceeded, err)
 	}
 
 	return conn, err
