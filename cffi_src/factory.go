@@ -28,28 +28,32 @@ var clientsLock = sync.Mutex{}
 var clients = make(map[string]tls_client.HttpClient)
 
 // RemoveSession deletes the client with the given sessionId from the client session storage.
+//
+// The client is closed after clientsLock is released. Closing can wait on the
+// client's own locks, for example behind a dial that is still running, and
+// every session in the process needs clientsLock for each request.
 func RemoveSession(sessionId string) {
 	clientsLock.Lock()
-	defer clientsLock.Unlock()
 	client, ok := clients[sessionId]
-	if !ok {
-		return
-	}
-	client.CloseIdleConnections()
-
 	delete(clients, sessionId)
-}
+	clientsLock.Unlock()
 
-// ClearSessionCache empties the client session storage.
-func ClearSessionCache() {
-	clientsLock.Lock()
-	defer clientsLock.Unlock()
-
-	for _, client := range clients {
+	if ok {
 		client.CloseIdleConnections()
 	}
+}
 
+// ClearSessionCache empties the client session storage. Like RemoveSession, it
+// closes the clients after clientsLock is released.
+func ClearSessionCache() {
+	clientsLock.Lock()
+	old := clients
 	clients = make(map[string]tls_client.HttpClient)
+	clientsLock.Unlock()
+
+	for _, client := range old {
+		client.CloseIdleConnections()
+	}
 }
 
 // GetClient returns the client with the given sessionId from the client session storage.
