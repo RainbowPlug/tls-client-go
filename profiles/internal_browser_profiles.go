@@ -383,6 +383,23 @@ var Chrome_155 = ClientProfile{
 	connectionFlow: 15663105,
 }
 
+// Chrome_156 is Chrome_155 (same ClientHello on the wire).
+//
+// MEASURED 2026-10-26 against Chrome 156.0.8078.47 (chrome-for-testing
+// headless-shell, win64) at tls.peet.ws: JA4 t13d1516h2_8daaf6152771_806a8c22fdea,
+// PeetPrint 8f568b2a409b82d0ec24cb84bf3bc3fc, Akamai h2
+// 52d84b11737d980aef856699f885ca86 - byte-for-byte the Chrome_155 target
+// above. 156 added no extension, changed no cipher/sigalg/key-share order, and
+// did not send trust-anchors (0xca34). So 156 is defined AS 155: if 155 is ever
+// re-measured and edited, 156 follows it and cannot silently drift apart.
+//
+// CAVEAT (unchanged from Chrome_155): captured from one binary type at one
+// origin. 0xca34 is sent conditionally by Chromium - a headful Chrome 155 on
+// this machine (--headless=new) DID send it that connection (17 ext,
+// t13d1517h2). Re-measure against the live fleet browser if a book starts
+// 403ing on the handshake.
+var Chrome_156 = Chrome_155
+
 var Chrome_150_PSK = ClientProfile{
 	clientHelloId: tls.ClientHelloID{
 		Client:               "Chrome",
