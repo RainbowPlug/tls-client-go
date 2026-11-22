@@ -33,6 +33,30 @@ const chrome152TrustAnchorsCapture = "00b80582df13020108839a648c9b2d010c08839a64
 
 var chrome152TrustAnchors = shuffleTrustAnchors(mustSplitTrustAnchors(chrome152TrustAnchorsCapture))
 
+// Stable Chrome 157.0.8103.51 Windows, captured 2026-11-23 through powhttp on a
+// real login.tab.com.au handshake. 186 bytes, 28 IDs, the same Chrome Root
+// Store set as 152 but SORTED by ID: Chromium sorts the anchors before encoding
+// them since 154 (chromium 942bda4298c1, the reason upstream bogdanfinn/tls-client
+// added Chrome_154 with ChromeSorted()), so every process sends these exact
+// bytes. Sent as captured, never shuffled. Equals upstream's ChromeSorted().
+const chrome157TrustAnchorsCapture = "00b80582df1302010582df1302060582df13020d0582df13020e0582df13020f0582df1302120582df1302130582df13021408839a648c9b2d010708839a648c9b2d010808839a648c9b2d010908839a648c9b2d010a08839a648c9b2d010b08839a648c9b2d010c08839a648c9b2d010d08839a648c9b2d011208839a648c9b2d011304d679090104d679090404d679090504d679090604d679090704d679090804d679090a04d679090b04d679090c04d679090d04d679090f"
+
+var chrome157TrustAnchors = mustSortedTrustAnchors(chrome157TrustAnchorsCapture)
+
+// mustSortedTrustAnchors decodes a capture and refuses it unless its IDs are
+// already in ascending order (what Chrome 154+ sends). It panics at package
+// load on a bad literal, so a wrong copy shows at once.
+func mustSortedTrustAnchors(capture string) []byte {
+	records := mustSplitTrustAnchors(capture)
+	for i := 1; i < len(records); i++ {
+		if string(records[i-1][1:]) >= string(records[i][1:]) {
+			panic("trust anchors capture is not sorted by ID")
+		}
+	}
+
+	return mustDecodeHex(capture)
+}
+
 // mustDecodeHex converts a wire-format hex string into extension data. It
 // panics on malformed input, which can only come from a literal in this
 // package.
