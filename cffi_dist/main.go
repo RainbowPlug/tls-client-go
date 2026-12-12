@@ -255,24 +255,41 @@ func request(requestParams *C.char) *C.char {
 	defer cancel()
 
 	// Track request lifecycle stage so callers know with certainty whether any
-	// bytes left the machine ("dial" / "tls" vs "write" / "headers" / "body").
+	// bytes of the actual HTTP request left the machine ("dial" / "tls" vs
+	// "write" / "headers" / "body").
+	// Note: connectDialer calls req.Write() for the HTTP proxy CONNECT request
+	// using the same ctx, which can trigger WroteRequest during the dial phase
+	// before GotConn fires. Gate WroteRequest on gotConn so proxy CONNECT writes
+	// never falsely advance stage past "dial".
 	var stageVal atomic.Value
+	var gotConn atomic.Bool
 	stageVal.Store("dial")
 	trace := &httptrace.ClientTrace{
+		GetConn: func(_ string) {
+			gotConn.Store(false)
+			stageVal.Store("dial")
+		},
 		ConnectStart: func(_, _ string) {
+			gotConn.Store(false)
 			stageVal.Store("dial")
 		},
 		TLSHandshakeStart: func() {
+			gotConn.Store(false)
 			stageVal.Store("tls")
 		},
 		GotConn: func(_ httptrace.GotConnInfo) {
+			gotConn.Store(true)
 			stageVal.Store("write")
 		},
 		WroteRequest: func(_ httptrace.WroteRequestInfo) {
-			stageVal.Store("headers")
+			if gotConn.Load() {
+				stageVal.Store("headers")
+			}
 		},
 		GotFirstResponseByte: func() {
-			stageVal.Store("body")
+			if gotConn.Load() {
+				stageVal.Store("body")
+			}
 		},
 	}
 	req = req.WithContext(httptrace.WithClientTrace(ctx, trace))
