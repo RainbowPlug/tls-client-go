@@ -25,6 +25,9 @@ type directDialer struct {
 }
 
 func newDirectDialer(timeout time.Duration, localAddr *net.TCPAddr, _dialer net.Dialer) proxy.ContextDialer {
+	if timeout <= 0 {
+		timeout = time.Duration(DefaultTimeoutSeconds) * time.Second
+	}
 	_dialer.Timeout = timeout
 	if nil != localAddr {
 		_dialer.LocalAddr = localAddr
@@ -54,6 +57,9 @@ func newSocksContextDialer(socksDialer proxy.Dialer) socksContextDialer {
 }
 
 func (s *socksContextDialer) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	if cd, ok := s.socksDialer.(proxy.ContextDialer); ok {
+		return cd.DialContext(ctx, network, address)
+	}
 	return s.socksDialer.Dial(network, address)
 }
 
@@ -107,7 +113,11 @@ func newConnectDialer(proxyUrlStr string, timeout time.Duration, localAddr *net.
 	}
 
 	_dialer := configDialer
-	_dialer.Timeout = timeout
+	if timeout > 0 {
+		_dialer.Timeout = timeout
+	} else {
+		_dialer.Timeout = time.Duration(DefaultTimeoutSeconds) * time.Second
+	}
 	if nil != localAddr {
 		_dialer.LocalAddr = localAddr
 	}
@@ -237,15 +247,34 @@ func (c *connectDialer) DialContext(ctx context.Context, network, address string
 		req.ProtoMajor = 1
 		req.ProtoMinor = 1
 
-		deadline := time.Now().Add(c.Timeout)
+		deadline, hasDeadline := ctx.Deadline()
+		if c.Timeout > 0 {
+			tDeadline := time.Now().Add(c.Timeout)
+			if !hasDeadline || tDeadline.Before(deadline) {
+				deadline = tDeadline
+				hasDeadline = true
+			}
+		}
+		if !hasDeadline {
+			deadline = time.Now().Add(time.Duration(DefaultTimeoutSeconds) * time.Second)
+		}
+
 		err := rawConn.SetDeadline(deadline)
 		if err != nil {
 			_ = rawConn.Close()
 			return nil, err
 		}
 
+		// Wake up a blocked CONNECT write/read immediately if ctx is cancelled
+		// (e.g. by DialTimeout's AfterFunc timer). Unregistered before returning
+		// the live tunnel conn so successful connections are never disturbed.
+		stopCancel := context.AfterFunc(ctx, func() {
+			_ = rawConn.SetDeadline(time.Now())
+		})
+
 		err = req.Write(rawConn)
 		if err != nil {
+			stopCancel()
 			if errors.Is(err, os.ErrDeadlineExceeded) {
 				c.logger.Error("deadline exceeded while trying to write proxy connection")
 			}
@@ -256,6 +285,7 @@ func (c *connectDialer) DialContext(ctx context.Context, network, address string
 
 		resp, err := http.ReadResponse(bufio.NewReader(rawConn), req)
 		if err != nil {
+			stopCancel()
 			if errors.Is(err, os.ErrDeadlineExceeded) {
 				c.logger.Error("deadline exceeded while trying to read proxy connection")
 			}
@@ -264,12 +294,20 @@ func (c *connectDialer) DialContext(ctx context.Context, network, address string
 			return nil, err
 		}
 
+		if !stopCancel() {
+			_ = rawConn.Close()
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, ctxErr
+			}
+			return nil, context.DeadlineExceeded
+		}
+
 		if resp.StatusCode != http.StatusOK {
 			_ = rawConn.Close()
 			return nil, errors.New("Proxy responded with non 200 code: " + resp.Status)
 		}
 
-		rawConn.SetDeadline(time.Time{})
+		_ = rawConn.SetDeadline(time.Time{})
 
 		return rawConn, nil
 	}
