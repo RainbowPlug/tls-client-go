@@ -6,13 +6,18 @@ package main
 import "C"
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/url"
 	"sync"
+	"sync/atomic"
+	"time"
 	"unsafe"
 
 	http "github.com/bogdanfinn/fhttp"
+	"github.com/bogdanfinn/fhttp/httptrace"
+	tls_client "github.com/bogdanfinn/tls-client"
 	tls_client_cffi_src "github.com/bogdanfinn/tls-client/cffi_src"
 	"github.com/google/uuid"
 )
@@ -220,9 +225,12 @@ func request(requestParams *C.char) *C.char {
 		return handleErrorResponse("", false, clientErr)
 	}
 
-	tlsClient, sessionId, withSession, err := tls_client_cffi_src.CreateClient(requestInput)
+	tlsClient, sessionId, withSession, release, err := tls_client_cffi_src.AcquireClient(requestInput)
 	if err != nil {
 		return handleErrorResponse(sessionId, withSession, err)
+	}
+	if release != nil {
+		defer release()
 	}
 
 	req, err := tls_client_cffi_src.BuildRequest(requestInput)
@@ -231,6 +239,43 @@ func request(requestParams *C.char) *C.char {
 
 		return handleErrorResponse(sessionId, withSession, clientErr)
 	}
+
+	// Enforce per-request timeout via context so every request on a session can
+	// specify its own deadline (dial + TLS + write + headers + body read).
+	var reqTimeout time.Duration
+	if requestInput.TimeoutMilliseconds > 0 {
+		reqTimeout = time.Duration(requestInput.TimeoutMilliseconds) * time.Millisecond
+	} else if requestInput.TimeoutSeconds > 0 {
+		reqTimeout = time.Duration(requestInput.TimeoutSeconds) * time.Second
+	} else {
+		reqTimeout = time.Duration(tls_client.DefaultTimeoutSeconds) * time.Second
+	}
+
+	ctx, cancel := context.WithTimeout(req.Context(), reqTimeout)
+	defer cancel()
+
+	// Track request lifecycle stage so callers know with certainty whether any
+	// bytes left the machine ("dial" / "tls" vs "write" / "headers" / "body").
+	var stageVal atomic.Value
+	stageVal.Store("dial")
+	trace := &httptrace.ClientTrace{
+		ConnectStart: func(_, _ string) {
+			stageVal.Store("dial")
+		},
+		TLSHandshakeStart: func() {
+			stageVal.Store("tls")
+		},
+		GotConn: func(_ httptrace.GotConnInfo) {
+			stageVal.Store("write")
+		},
+		WroteRequest: func(_ httptrace.WroteRequestInfo) {
+			stageVal.Store("headers")
+		},
+		GotFirstResponseByte: func() {
+			stageVal.Store("body")
+		},
+	}
+	req = req.WithContext(httptrace.WithClientTrace(ctx, trace))
 
 	cookies := buildCookies(requestInput.RequestCookies)
 
@@ -246,8 +291,9 @@ func request(requestParams *C.char) *C.char {
 
 	if reqErr != nil {
 		clientErr := tls_client_cffi_src.NewTLSClientError(fmt.Errorf("failed to do request: %w", reqErr))
+		errStage, _ := stageVal.Load().(string)
 
-		return handleErrorResponse(sessionId, withSession, clientErr)
+		return handleErrorResponseWithStage(sessionId, withSession, clientErr, errStage)
 	}
 
 	if resp == nil {
@@ -260,7 +306,7 @@ func request(requestParams *C.char) *C.char {
 
 	response, err := tls_client_cffi_src.BuildResponse(sessionId, withSession, resp, targetCookies, requestInput)
 	if err != nil {
-		return handleErrorResponse(sessionId, withSession, err)
+		return handleErrorResponseWithStage(sessionId, withSession, err, "body")
 	}
 
 	jsonResponse, marshallError := json.Marshal(response)
@@ -281,12 +327,17 @@ func request(requestParams *C.char) *C.char {
 }
 
 func handleErrorResponse(sessionId string, withSession bool, err *tls_client_cffi_src.TLSClientError) *C.char {
+	return handleErrorResponseWithStage(sessionId, withSession, err, "")
+}
+
+func handleErrorResponseWithStage(sessionId string, withSession bool, err *tls_client_cffi_src.TLSClientError, errorStage string) *C.char {
 	response := tls_client_cffi_src.Response{
-		Id:      uuid.New().String(),
-		Status:  0,
-		Body:    err.Error(),
-		Headers: nil,
-		Cookies: nil,
+		Id:         uuid.New().String(),
+		Status:     0,
+		Body:       err.Error(),
+		ErrorStage: errorStage,
+		Headers:    nil,
+		Cookies:    nil,
 	}
 
 	if withSession {

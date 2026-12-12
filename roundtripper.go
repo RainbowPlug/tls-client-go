@@ -413,7 +413,7 @@ func (rt *roundTripper) dialTLSWithSetup(ctx context.Context, network, addr stri
 		network = "tcp6"
 	}
 
-	rawConn, err := rt.dialer.DialContext(ctx, network, addr)
+	rawConn, err := rt.dialWithTimeout(ctx, network, addr)
 	if err != nil {
 		return nil, err
 	}
@@ -437,7 +437,16 @@ func (rt *roundTripper) dialTLSWithSetup(ctx context.Context, network, addr stri
 	rawConn = rt.bandwidthTracker.TrackConnection(ctx, rawConn)
 
 	conn := tls.UClient(rawConn, tlsConfig, rt.clientHelloId, rt.withRandomTlsExtensionOrder, rt.forceHttp1, rt.disableHttp3)
-	if err = conn.HandshakeContext(ctx); err != nil {
+	tlsCtx := ctx
+	var tlsCancel context.CancelFunc
+	if rt.transportOptions != nil && rt.transportOptions.TLSHandshakeTimeout != nil && *rt.transportOptions.TLSHandshakeTimeout > 0 {
+		tlsCtx, tlsCancel = context.WithTimeout(ctx, *rt.transportOptions.TLSHandshakeTimeout)
+	}
+	err = conn.HandshakeContext(tlsCtx)
+	if tlsCancel != nil {
+		tlsCancel()
+	}
+	if err != nil {
 		_ = conn.Close()
 
 		return nil, err
@@ -608,11 +617,32 @@ func (rt *roundTripper) dialTLSWithSetup(ctx context.Context, network, addr stri
 	return nil, errProtocolNegotiated
 }
 
+func (rt *roundTripper) dialWithTimeout(ctx context.Context, network, addr string) (net.Conn, error) {
+	if rt.transportOptions == nil || rt.transportOptions.DialTimeout == nil || *rt.transportOptions.DialTimeout <= 0 {
+		return rt.dialer.DialContext(ctx, network, addr)
+	}
+	// Cancel only when the dial timeout actually fires, never after a successful
+	// dial, so HTTP/2 proxy tunnels tied to ctx stay alive.
+	dialCtx, cancel := context.WithCancel(ctx)
+	timer := time.AfterFunc(*rt.transportOptions.DialTimeout, cancel)
+	conn, err := rt.dialer.DialContext(dialCtx, network, addr)
+	if !timer.Stop() {
+		if err == nil && conn != nil {
+			_ = conn.Close()
+		}
+		if err != nil {
+			return nil, err
+		}
+		return nil, fmt.Errorf("tls-client: dial to %s timed out after %s: %w", addr, *rt.transportOptions.DialTimeout, context.DeadlineExceeded)
+	}
+	return conn, err
+}
+
 func (rt *roundTripper) dial(ctx context.Context, network, addr string) (net.Conn, error) {
 	if network == "tcp" && rt.disableIPV6 {
 		network = "tcp4"
 	}
-	return rt.dialer.DialContext(ctx, network, addr)
+	return rt.dialWithTimeout(ctx, network, addr)
 }
 
 func (rt *roundTripper) buildHttp1Transport() *http.Transport {
@@ -695,7 +725,7 @@ func (rt *roundTripper) dialTLSForWebsocket(ctx context.Context, network, addr s
 		network = "tcp6"
 	}
 
-	rawConn, err := rt.dialer.DialContext(ctx, network, addr)
+	rawConn, err := rt.dialWithTimeout(ctx, network, addr)
 	if err != nil {
 		return nil, err
 	}

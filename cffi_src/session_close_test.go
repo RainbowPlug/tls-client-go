@@ -33,7 +33,10 @@ func TestClosingASessionDoesNotHoldTheOthers(t *testing.T) {
 			other := &closeWaitsClient{entered: make(chan struct{}), release: release}
 
 			clientsLock.Lock()
-			clients = map[string]tls_client.HttpClient{"closing": closing, "other": other}
+			clients = map[string]*sessionEntry{
+				"closing": {client: closing},
+				"other":   {client: other},
+			}
 			clientsLock.Unlock()
 			defer ClearSessionCache()
 			defer close(release)

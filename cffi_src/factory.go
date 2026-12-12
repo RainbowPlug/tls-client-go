@@ -22,36 +22,80 @@ import (
 	"github.com/google/uuid"
 )
 
+type sessionEntry struct {
+	client   tls_client.HttpClient
+	inFlight int
+	closing  bool
+}
+
 var clientsLock = sync.Mutex{}
 
 // clients contains all registered clients, mapped by their individual IDs
-var clients = make(map[string]tls_client.HttpClient)
+var clients = make(map[string]*sessionEntry)
 
 // RemoveSession deletes the client with the given sessionId from the client session storage.
 //
-// The client is closed after clientsLock is released. Closing can wait on the
-// client's own locks, for example behind a dial that is still running, and
-// every session in the process needs clientsLock for each request.
+// If requests are currently in flight on this session, CloseIdleConnections is
+// deferred until the last in-flight request calls ReleaseClient, avoiding a
+// race between destroySession and an active execute_request.
 func RemoveSession(sessionId string) {
 	clientsLock.Lock()
-	client, ok := clients[sessionId]
+	entry, ok := clients[sessionId]
 	delete(clients, sessionId)
+	var toClose tls_client.HttpClient
+	if ok && entry != nil {
+		entry.closing = true
+		if entry.inFlight == 0 {
+			toClose = entry.client
+		}
+	}
 	clientsLock.Unlock()
 
-	if ok {
-		client.CloseIdleConnections()
+	if toClose != nil {
+		toClose.CloseIdleConnections()
+	}
+}
+
+// ReleaseSession decrements the in-flight counter for a session entry acquired
+// by AcquireClient and closes its idle connections if RemoveSession ran while
+// the request was in flight.
+func ReleaseSession(entry *sessionEntry) {
+	if entry == nil {
+		return
+	}
+	clientsLock.Lock()
+	entry.inFlight--
+	var toClose tls_client.HttpClient
+	if entry.closing && entry.inFlight <= 0 {
+		toClose = entry.client
+	}
+	clientsLock.Unlock()
+
+	if toClose != nil {
+		toClose.CloseIdleConnections()
 	}
 }
 
 // ClearSessionCache empties the client session storage. Like RemoveSession, it
-// closes the clients after clientsLock is released.
+// closes idle clients after clientsLock is released and defers closing any
+// session with in-flight requests.
 func ClearSessionCache() {
 	clientsLock.Lock()
 	old := clients
-	clients = make(map[string]tls_client.HttpClient)
+	clients = make(map[string]*sessionEntry)
+	var toClose []tls_client.HttpClient
+	for _, entry := range old {
+		if entry == nil {
+			continue
+		}
+		entry.closing = true
+		if entry.inFlight == 0 && entry.client != nil {
+			toClose = append(toClose, entry.client)
+		}
+	}
 	clientsLock.Unlock()
 
-	for _, client := range old {
+	for _, client := range toClose {
 		client.CloseIdleConnections()
 	}
 }
@@ -62,18 +106,56 @@ func GetClient(sessionId string) (tls_client.HttpClient, error) {
 	clientsLock.Lock()
 	defer clientsLock.Unlock()
 
-	client, ok := clients[sessionId]
+	entry, ok := clients[sessionId]
 
-	if !ok {
+	if !ok || entry == nil || entry.client == nil {
 		return nil, fmt.Errorf("no client found for sessionId: %s", sessionId)
 	}
 
-	return client, nil
+	return entry.client, nil
 }
 
-// CreateClient creates a new client from a given RequestInput.
-//
-// The RequestInput should only contain a TLSClientIdentifier or a CustomTlsClient. If both are provided, an error will be returned.
+// AcquireClient creates or fetches the client for requestInput and increments
+// its in-flight refcount when withSession is true. Callers MUST invoke the
+// returned release function (safe to call even if nil).
+func AcquireClient(requestInput RequestInput) (client tls_client.HttpClient, sessionID string, withSession bool, release func(), clientErr *TLSClientError) {
+	useSession := true
+	sessionId := requestInput.SessionId
+
+	newSessionId := uuid.New().String()
+	if sessionId != nil && *sessionId != "" {
+		newSessionId = *sessionId
+	} else {
+		useSession = false
+	}
+
+	if requestInput.TLSClientIdentifier != "" && requestInput.CustomTlsClient != nil {
+		clientErr := NewTLSClientError(fmt.Errorf("cannot build client out of client identifier and custom tls client information. Please provide only one of them"))
+
+		return nil, newSessionId, useSession, nil, clientErr
+	}
+
+	if requestInput.TimeoutSeconds != 0 && requestInput.TimeoutMilliseconds != 0 {
+		clientErr := NewTLSClientError(fmt.Errorf("cannot build client with both defined timeout in seconds and timeout in milliseconds. Please provide only one of them"))
+
+		return nil, newSessionId, useSession, nil, clientErr
+	}
+
+	tlsClient, entry, err := getTlsClient(requestInput, newSessionId, useSession, true)
+	if err != nil {
+		clientErr := NewTLSClientError(fmt.Errorf("failed to build client out of request input: %w", err))
+
+		return nil, newSessionId, useSession, nil, clientErr
+	}
+
+	var rel func()
+	if entry != nil {
+		rel = func() { ReleaseSession(entry) }
+	}
+	return tlsClient, newSessionId, useSession, rel, nil
+}
+
+// CreateClient creates a new client from a given RequestInput (legacy wrapper).
 func CreateClient(requestInput RequestInput) (client tls_client.HttpClient, sessionID string, withSession bool, clientErr *TLSClientError) {
 	useSession := true
 	sessionId := requestInput.SessionId
@@ -97,7 +179,7 @@ func CreateClient(requestInput RequestInput) (client tls_client.HttpClient, sess
 		return nil, newSessionId, useSession, clientErr
 	}
 
-	tlsClient, err := getTlsClient(requestInput, newSessionId, useSession)
+	tlsClient, _, err := getTlsClient(requestInput, newSessionId, useSession, false)
 	if err != nil {
 		clientErr := NewTLSClientError(fmt.Errorf("failed to build client out of request input: %w", err))
 
@@ -265,14 +347,20 @@ func BuildResponse(sessionId string, withSession bool, resp *http.Response, cook
 		}
 	}
 
-	finalResponse := string(respBodyBytes)
+	var finalResponse string
 
 	if isByteResponse {
 		mimeType := http.DetectContentType(respBodyBytes)
-		base64Encoding := fmt.Sprintf("data:%s;base64,", mimeType)
-		base64Encoding += base64.StdEncoding.EncodeToString(respBodyBytes)
-
-		finalResponse = base64Encoding
+		prefixLen := len("data:") + len(mimeType) + len(";base64,")
+		encLen := base64.StdEncoding.EncodedLen(len(respBodyBytes))
+		buf := make([]byte, prefixLen+encLen)
+		n := copy(buf, "data:")
+		n += copy(buf[n:], mimeType)
+		n += copy(buf[n:], ";base64,")
+		base64.StdEncoding.Encode(buf[n:], respBodyBytes)
+		finalResponse = string(buf)
+	} else {
+		finalResponse = string(respBodyBytes)
 	}
 
 	response := Response{
@@ -296,26 +384,29 @@ func BuildResponse(sessionId string, withSession bool, resp *http.Response, cook
 	return response, nil
 }
 
-func getTlsClient(requestInput RequestInput, sessionId string, withSession bool) (tls_client.HttpClient, error) {
+func getTlsClient(requestInput RequestInput, sessionId string, withSession bool, trackInFlight bool) (tls_client.HttpClient, *sessionEntry, error) {
 	clientsLock.Lock()
 	defer clientsLock.Unlock()
 
 	tlsClientIdentifier := requestInput.TLSClientIdentifier
 	proxyUrl := requestInput.ProxyUrl
 
-	client, ok := clients[sessionId]
+	entry, ok := clients[sessionId]
 
-	if ok && withSession {
-		modifiedClient, changed, err := handleModification(client, proxyUrl, requestInput.FollowRedirects, requestInput.IsRotatingProxy)
+	if ok && withSession && entry != nil && entry.client != nil {
+		modifiedClient, changed, err := handleModification(entry.client, proxyUrl, requestInput.FollowRedirects, requestInput.IsRotatingProxy)
 		if err != nil {
-			return nil, fmt.Errorf("failed to modify existing client: %w", err)
+			return nil, nil, fmt.Errorf("failed to modify existing client: %w", err)
 		}
 
 		if changed {
-			clients[sessionId] = modifiedClient
+			entry.client = modifiedClient
+		}
+		if trackInFlight {
+			entry.inFlight++
 		}
 
-		return modifiedClient, nil
+		return modifiedClient, entry, nil
 	}
 
 	clientProfile := profiles.DefaultClientProfile
@@ -323,7 +414,7 @@ func getTlsClient(requestInput RequestInput, sessionId string, withSession bool)
 	if requestInput.CustomTlsClient != nil {
 		clientHelloId, h2Settings, h2SettingsOrder, pseudoHeaderOrder, connectionFlow, priorityFrames, headerPriority, streamId, allowHttp, h3Settings, h3SettingsOrder, h3PriorityParam, h3PseudoHeaderOrder, http3SendGreaseFrames, err := getCustomTlsClientProfile(requestInput.CustomTlsClient)
 		if err != nil {
-			return nil, fmt.Errorf("can not build http client out of custom tls client information: %w", err)
+			return nil, nil, fmt.Errorf("can not build http client out of custom tls client information: %w", err)
 		}
 
 		clientProfile = profiles.NewClientProfile(clientHelloId, h2Settings, h2SettingsOrder, pseudoHeaderOrder, connectionFlow, priorityFrames, headerPriority, streamId, allowHttp, h3Settings, h3SettingsOrder, h3PriorityParam, h3PseudoHeaderOrder, http3SendGreaseFrames)
@@ -333,18 +424,11 @@ func getTlsClient(requestInput RequestInput, sessionId string, withSession bool)
 		clientProfile = getTlsClientProfile(tlsClientIdentifier)
 	}
 
-	timeoutOption := tls_client.WithTimeoutSeconds(tls_client.DefaultTimeoutSeconds)
-
-	if requestInput.TimeoutSeconds != 0 {
-		timeoutOption = tls_client.WithTimeoutSeconds(requestInput.TimeoutSeconds)
-	}
-
-	if requestInput.TimeoutMilliseconds != 0 {
-		timeoutOption = tls_client.WithTimeoutMilliseconds(requestInput.TimeoutMilliseconds)
-	}
-
+	// Per-request timeout is enforced via context.WithTimeout in cffi_dist/main.go
+	// so a single session can vary timeouts across requests (e.g. fast 5s scrape
+	// vs 15s bet confirm) instead of latching the first request's timeout forever.
 	options := []tls_client.HttpClientOption{
-		timeoutOption,
+		tls_client.WithTimeoutSeconds(0),
 		tls_client.WithClientProfile(clientProfile),
 	}
 
@@ -387,6 +471,8 @@ func getTlsClient(requestInput RequestInput, sessionId string, withSession bool)
 			WriteBufferSize:        requestInput.TransportOptions.WriteBufferSize,
 			ReadBufferSize:         requestInput.TransportOptions.ReadBufferSize,
 			IdleConnTimeout:        requestInput.TransportOptions.IdleConnTimeout,
+			DialTimeout:            requestInput.TransportOptions.DialTimeout,
+			TLSHandshakeTimeout:    requestInput.TransportOptions.TLSHandshakeTimeout,
 			// RootCAs:                requestInput.TransportOptions.RootCAs,
 		}
 
@@ -396,7 +482,7 @@ func getTlsClient(requestInput RequestInput, sessionId string, withSession bool)
 	if requestInput.LocalAddress != nil {
 		localAddr, err := net.ResolveTCPAddr("", *requestInput.LocalAddress)
 		if err != nil {
-			return nil, fmt.Errorf("failed to resolve tcp address from local %s address: %w", *requestInput.LocalAddress, err)
+			return nil, nil, fmt.Errorf("failed to resolve tcp address from local %s address: %w", *requestInput.LocalAddress, err)
 		}
 
 		options = append(options, tls_client.WithLocalAddr(*localAddr))
@@ -456,12 +542,21 @@ func getTlsClient(requestInput RequestInput, sessionId string, withSession bool)
 	}
 
 	tlsClient, err := tls_client.NewHttpClient(tls_client.NewNoopLogger(), options...)
-
-	if withSession {
-		clients[sessionId] = tlsClient
+	if err != nil || tlsClient == nil {
+		// Never store a nil client in clients[] (prevents RemoveSession nil-deref panics).
+		return nil, nil, err
 	}
 
-	return tlsClient, err
+	var newEntry *sessionEntry
+	if withSession {
+		newEntry = &sessionEntry{client: tlsClient}
+		if trackInFlight {
+			newEntry.inFlight = 1
+		}
+		clients[sessionId] = newEntry
+	}
+
+	return tlsClient, newEntry, nil
 }
 
 func getCustomTlsClientProfile(customClientDefinition *CustomTlsClient) (tls.ClientHelloID, map[http2.SettingID]uint32, []http2.SettingID, []string, uint32, []http2.Priority, *http2.PriorityParam, uint32, bool, map[uint64]uint64, []uint64, uint32, []string, bool, error) {

@@ -25,6 +25,12 @@ type TransportOptions struct {
 	// IdleConnTimeout is the maximum amount of time an idle (keep-alive)
 	// connection will remain idle before closing itself. Zero means no limit.
 	IdleConnTimeout *time.Duration
+	// DialTimeout bounds TCP dial + proxy CONNECT per connection attempt,
+	// independent of the overall request timeout. Zero/nil uses the request context.
+	DialTimeout *time.Duration
+	// TLSHandshakeTimeout bounds the TLS handshake per connection attempt,
+	// independent of the overall request timeout. Zero/nil uses the request context.
+	TLSHandshakeTimeout *time.Duration
 	// RootCAs is the set of root certificate authorities used to verify
 	// the remote server's certificate.
 	RootCAs                *x509.CertPool

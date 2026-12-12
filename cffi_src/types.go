@@ -142,6 +142,8 @@ type TransportOptions struct {
 	// IdleConnTimeout is the maximum amount of time an idle (keep-alive)
 	// connection will remain idle before closing itself. Zero means no limit.
 	IdleConnTimeout        *time.Duration `json:"idleConnTimeout"`
+	DialTimeout            *time.Duration `json:"dialTimeout"`
+	TLSHandshakeTimeout    *time.Duration `json:"tlsHandshakeTimeout"`
 	MaxIdleConns           int            `json:"maxIdleConns"`
 	MaxIdleConnsPerHost    int            `json:"maxIdleConnsPerHost"`
 	MaxConnsPerHost        int            `json:"maxConnsPerHost"`
@@ -204,5 +206,6 @@ type Response struct {
 	SessionId    string              `json:"sessionId,omitempty"`
 	Target       string              `json:"target"`
 	UsedProtocol string              `json:"usedProtocol"`
+	ErrorStage   string              `json:"errorStage,omitempty"`
 	Status       int                 `json:"status"`
 }
