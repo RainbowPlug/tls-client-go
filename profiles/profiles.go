@@ -41,6 +41,8 @@ var MappedTLSClients = map[string]ClientProfile{
 	"chrome_157_PSK":         Chrome_157_PSK,
 	"chrome_158":             Chrome_158,
 	"chrome_158_PSK":         Chrome_158_PSK,
+	"chrome_159":             Chrome_159,
+	"chrome_159_PSK":         Chrome_159_PSK,
 	"chrome_152_PSK":         Chrome_152_PSK,
 	"brave_146":              Brave_146,
 	"brave_146_PSK":          Brave_146_PSK,

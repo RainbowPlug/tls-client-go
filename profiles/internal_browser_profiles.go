@@ -3547,8 +3547,15 @@ var Chrome_157 = ClientProfile{
 // CONDITIONALLY rather than never, so re-measure against a second site
 // before treating "155 never sends 0xca34" as settled.
 
-// Chrome_158: stable 2026-11-18. Same handshake as 157 (no new TLS change in
-// 158; re-measure if a book starts refusing it). Aliased like Chrome_156.
+// Chrome_158: stable 2026-11-18. Same handshake as 157 (verified against real
+// Chrome 158.0.0.0 at tls.peet.ws: JA4 t13d1517h2_8daaf6152771_cb7bf5808d99,
+// PeetPrint fc97c1cdfb1409c9a9326c1b726d1dee, sorted 28-ID trust_anchors).
 var Chrome_158 = Chrome_157
 
 var Chrome_158_PSK = Chrome_157_PSK
+
+// Chrome_159: aliased to Chrome_158 ahead of stable release (re-measure against
+// a live Chrome 159 capture once promoted if trust_anchors or extensions move).
+var Chrome_159 = Chrome_158
+
+var Chrome_159_PSK = Chrome_158_PSK
